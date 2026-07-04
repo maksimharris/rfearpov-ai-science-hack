@@ -1,0 +1,37 @@
+# Dockerfile.backend — FastAPI-сервис «Фабрики гипотез».
+#
+# ВНИМАНИЕ: этот образ НЕ делает и не должен делать реальных сетевых
+# вызовов к LLM API — LLM_PROVIDER=mock по умолчанию (см. .env, раздел 4
+# ТЗ для Claude Code). Первый запуск скачивает веса embedding-модели
+# (sentence-transformers) с Hugging Face Hub — это одноразовая загрузка
+# файлов модели, не платный API-вызов.
+
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# build-essential/g++ — на случай, если для платформы деплоя не найдётся
+# готового wheel для компилируемых зависимостей chromadb (hnswlib) и pip
+# соберёт их из исходников. Не тестировалось локально (сборка не
+# выполнялась из-за недоступности исполняемой среды на момент разработки,
+# см. docs/decisions.md) — при первом реальном docker build это первое,
+# что стоит проверить, если сборка упадёт на chromadb/hnswlib.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
