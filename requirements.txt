@@ -1,0 +1,41 @@
+# --- Backend / API ---
+fastapi==0.115.0
+uvicorn[standard]==0.32.0
+pydantic==2.9.2
+python-dotenv==1.0.1
+python-multipart==0.0.12         # нужен FastAPI для приёма multipart/form (загрузка файлов, /sources/upload)
+
+# --- HTTP-клиент для Streamlit-фронтенда ---
+requests==2.32.3
+
+# --- Экспорт метрик в xlsx (раздел 5 ТЗ) ---
+openpyxl==3.1.5
+
+# --- LLM SDK (раздел 4 ТЗ: НЕ используется в коде, не вызывается по сети —
+# оставлено как заготовка на случай подключения реального LLM пользователем,
+# см. src/llm/client.py::YandexLLMClient и README → "Как подключить реальный LLM") ---
+anthropic==0.39.0
+# openai==1.54.0
+
+# --- Retrieval / векторная БД ---
+chromadb==0.5.20
+sentence-transformers==3.2.1     # локальная мультиязычная embedding-модель (BGE/E5)
+
+# --- Обработка документов ---
+pypdf==5.1.0                     # извлечение текста из PDF
+python-docx==1.1.2               # чтение .docx и генерация отчётов (п.11)
+pandas==2.2.3                    # работа с CSV/табличными экспериментальными данными
+
+# --- Граф связей (п.8) ---
+networkx==3.4.2
+pyvis==0.3.2
+
+# --- Frontend ---
+streamlit==1.39.0
+
+# --- Экспорт отчётов (п.11) ---
+reportlab==4.2.5                 # генерация PDF
+
+# --- Тестирование ---
+pytest==8.3.3
+pytest-mock==3.14.0
