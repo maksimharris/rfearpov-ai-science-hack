@@ -2,14 +2,9 @@
 src/feedback/feedback_store.py
 
 Приём обратной связи эксперта по гипотезе (подтверждена/отклонена) и
-обновление feedback_status/expert_comment гипотезы. Также реализует
-требование п.14 продукта (упомянуто в docstring Source.trust_weight):
-подтверждение гипотезы немного повышает доверие к процитированным
-источникам, отклонение — немного понижает.
-
-Полноценное "дообучение на фидбэке" явно вне scope этой сессии (раздел 2
-ТЗ для Claude Code: "достаточно, чтобы фидбэк сохранялся и повышал
-trust_weight источника") — здесь простое инкрементальное правило, не ML.
+обновление feedback_status/expert_comment гипотезы (ТЗ v2, раздел 3c,
+требование 4). Обновление trust_weight источников вынесено в
+src/feedback/retraining_loop.py (по названию файла из ТЗ).
 """
 
 from __future__ import annotations
@@ -17,10 +12,8 @@ from __future__ import annotations
 from uuid import UUID
 
 from models.schemas import FeedbackEntry, FeedbackStatus, Hypothesis
+from src.feedback.retraining_loop import apply_trust_weight_update
 from src.storage.db import Storage
-
-TRUST_WEIGHT_DELTA_ON_CONFIRM = 0.05
-TRUST_WEIGHT_DELTA_ON_REJECT = -0.03
 
 
 class HypothesisNotFoundError(LookupError):
@@ -50,15 +43,6 @@ def record_feedback(
     hypothesis.expert_comment = comment
     storage.update_hypothesis(hypothesis)
 
-    if status in (FeedbackStatus.confirmed, FeedbackStatus.rejected) and hypothesis.cited_source_ids:
-        delta = (
-            TRUST_WEIGHT_DELTA_ON_CONFIRM
-            if status == FeedbackStatus.confirmed
-            else TRUST_WEIGHT_DELTA_ON_REJECT
-        )
-        sources = storage.get_sources_by_ids(hypothesis.cited_source_ids)
-        for source in sources.values():
-            source.trust_weight = max(0.0, min(1.0, source.trust_weight + delta))
-            storage.save_source(source)
+    apply_trust_weight_update(storage, hypothesis, status)
 
     return hypothesis, entry

@@ -15,6 +15,7 @@ services:
     volumes:
       - ./data:/app/data          # персистентная база знаний переживает пересборку контейнера
       - ./config:/app/config      # зарезервировано под будущие пресеты конфигурации (сейчас не используется)
+      - ./metrics_hypothesis_factory.xlsx:/app/metrics_hypothesis_factory.xlsx:ro   # ТЗ v2: реальный шаблон метрик для scripts/export_metrics.py
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]

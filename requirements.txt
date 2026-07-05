@@ -3,7 +3,8 @@ fastapi==0.115.0
 uvicorn[standard]==0.32.0
 pydantic==2.9.2
 python-dotenv==1.0.1
-python-multipart==0.0.12         # нужен FastAPI для приёма multipart/form (загрузка файлов, /sources/upload)
+python-multipart==0.0.12
+# нужен FastAPI для приёма multipart/form (загрузка файлов, /sources/upload)
 
 # --- HTTP-клиент для Streamlit-фронтенда ---
 requests==2.32.3
@@ -11,15 +12,31 @@ requests==2.32.3
 # --- Экспорт метрик в xlsx (раздел 5 ТЗ) ---
 openpyxl==3.1.5
 
-# --- LLM SDK (раздел 4 ТЗ: НЕ используется в коде, не вызывается по сети —
-# оставлено как заготовка на случай подключения реального LLM пользователем,
-# см. src/llm/client.py::YandexLLMClient и README → "Как подключить реальный LLM") ---
+# --- LLM SDK ---
+# ТЗ v2, раздел 4: ограничение снято — YandexLLMClient реально вызывает
+# Yandex AI Studio через OpenAI-совместимый Responses API (openai SDK).
+# ВАЖНО: openai>=1.66.0 обязателен - именно с этой версии SDK появился
+# ресурс client.responses (Responses API), который использует
+# src/llm/client.py::YandexLLMClient. Более старые версии (например,
+# 1.54.0, которая стояла раньше) падают с AttributeError: 'OpenAI' object
+# has no attribute 'responses' (см. docs/decisions.md, v2.14).
+openai==1.66.5
+# ВАЖНО: httpx>=0.28 убрал параметр 'proxies' - более старые openai (<1.55.3)
+# падали из-за этого с TypeError: Client.__init__() got an unexpected
+# keyword argument 'proxies'. openai==1.66.5 уже сам совместим с новым httpx,
+# но пин ниже фиксирует проверенную рабочую комбинацию версий (см.
+# docs/decisions.md, v2.13/v2.14).
+httpx==0.27.2
+# anthropic оставлен на случай, если пользователь позже подключит Claude
+# напрямую (см. README → "Как сменить модель/провайдера") — сейчас не используется.
 anthropic==0.39.0
-# openai==1.54.0
 
 # --- Retrieval / векторная БД ---
 chromadb==0.5.20
 sentence-transformers==3.2.1     # локальная мультиязычная embedding-модель (BGE/E5)
+
+# --- Определение языка (ТЗ v2, раздел 3b: RU/EN/ZH) ---
+langdetect==1.0.9
 
 # --- Обработка документов ---
 pypdf==5.1.0                     # извлечение текста из PDF

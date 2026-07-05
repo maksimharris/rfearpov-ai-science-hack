@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import date as date_type
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -201,6 +202,44 @@ class Relation(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Карта проверки гипотезы (ТЗ v2, раздел 3e, требование 5)
+# ---------------------------------------------------------------------------
+
+class VerificationStep(BaseModel):
+    """Один шаг карты проверки гипотезы — конкретный эксперимент/измерение,
+    а не общий совет одной фразой."""
+
+    step_number: int = Field(ge=1, description="Порядковый номер шага")
+    description: str = Field(description="Что именно нужно сделать (эксперимент/измерение)")
+    required_resources: list[str] = Field(
+        default_factory=list,
+        description="Необходимые оборудование, реагенты, время",
+    )
+    success_criteria: str = Field(description="Как понять, что гипотеза подтвердилась")
+    failure_criteria: str = Field(description="Как понять, что гипотеза опровергнута")
+
+
+# ---------------------------------------------------------------------------
+# Противоречия и пробелы между источниками (ТЗ v2, раздел 3d, этап 4)
+# ---------------------------------------------------------------------------
+
+class ContradictionOrGap(BaseModel):
+    """Одна запись о противоречии между источниками или пробеле в знаниях,
+    найденном при анализе <sources> — формируется ДО списка гипотез
+    (см. Приложение A, этап 4 мыслительного процесса эксперта)."""
+
+    type: Literal["contradiction", "gap"] = Field(
+        description="'contradiction' — источники противоречат друг другу; "
+        "'gap' — комбинация параметров слабо покрыта источниками"
+    )
+    description: str = Field(description="Описание противоречия/пробела")
+    source_ids_involved: list[UUID] = Field(
+        default_factory=list,
+        description="Источники, между которыми обнаружено противоречие (пусто для gap, если неприменимо)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Гипотеза
 # ---------------------------------------------------------------------------
 
@@ -227,6 +266,16 @@ class Hypothesis(BaseModel):
         ),
     )
 
+    hypothesis_type: Literal["evidence_based", "speculative"] = Field(
+        default="evidence_based",
+        description=(
+            "ТЗ v2, раздел 3f: 'speculative' — гипотеза сформирована без опоры на "
+            "источники (пользователь явно согласился при нехватке релевантной "
+            "литературы, allow_speculative=True); ОБЯЗАНА визуально отделяться от "
+            "evidence_based в UI и не должна иметь cited_source_ids."
+        ),
+    )
+
     text: str = Field(description="Формулировка гипотезы")
     mechanism: str = Field(description="Предполагаемый механизм воздействия")
     assumptions: list[str] = Field(
@@ -239,11 +288,25 @@ class Hypothesis(BaseModel):
     )
     cited_source_ids: list[UUID] = Field(
         default_factory=list,
-        description="Источники, использованные при генерации и обосновании",
+        description=(
+            "Источники, использованные при генерации и обосновании. Обязательно "
+            "непусто для hypothesis_type='evidence_based' (ТЗ v2, требование 8); "
+            "всегда пусто для 'speculative'."
+        ),
     )
     entity_ids: list[UUID] = Field(
         default_factory=list,
-        description="Сущности, связанные с гипотезой",
+        description="Сущности (из Entity-хранилища), связанные с гипотезой — резолвятся из mentioned_entity_names",
+    )
+    mentioned_entity_names: list[str] = Field(
+        default_factory=list,
+        description=(
+            "ТЗ v2, Приложение A: LLM/мок возвращают 'entity_ids_mentioned' как "
+            "свободные названия сущностей (например 'рутений', 'гамма-штрих фаза'), "
+            "а не UUID нашего Entity-хранилища — сырые названия хранятся здесь, "
+            "entity_ids заполняется best-effort резолвом имён в rag_core. См. "
+            "docs/decisions.md."
+        ),
     )
 
     # Предварительные оценки критериев — заполняются LLM при генерации,
@@ -268,7 +331,20 @@ class Hypothesis(BaseModel):
     )
     verification_recommendation: str | None = Field(
         default=None,
-        description="Рекомендация по эксперименту для проверки гипотезы",
+        description=(
+            "Однострочная рекомендация от ranking/uncertainty.py на основе "
+            "согласованности источников. С ТЗ v2 основным UI-полем стала "
+            "verification_plan (пошаговая карта) — это поле сохранено для "
+            "обратной совместимости и как краткая сводка."
+        ),
+    )
+    verification_plan: list[VerificationStep] = Field(
+        default_factory=list,
+        description=(
+            "ТЗ v2, раздел 3e, требование 5: пошаговая карта проверки гипотезы "
+            "(2-4 шага), формируется LLM/моком в том же вызове, что и сама "
+            "гипотеза — НЕ генерируется отдельным запросом."
+        ),
     )
 
     # Заполняется модулем feedback/feedback_store.py
@@ -291,10 +367,14 @@ class Hypothesis(BaseModel):
 # ---------------------------------------------------------------------------
 
 class RankingWeights(BaseModel):
-    """Веса критериев ранжирования, задаваемые пользователем."""
+    """Веса критериев ранжирования, задаваемые пользователем.
 
-    novelty: float = Field(default=0.25, ge=0.0, le=1.0)
-    business_impact: float = Field(default=0.35, ge=0.0, le=1.0)
+    ТЗ v2, раздел 3a, требования 3 и 7: значения по умолчанию изменены — вес
+    score_business_impact доминирует (0.40) осознанно, это не "одно из
+    равных" значений, а приоритет заказчика."""
+
+    novelty: float = Field(default=0.20, ge=0.0, le=1.0)
+    business_impact: float = Field(default=0.40, ge=0.0, le=1.0)
     feasibility: float = Field(default=0.25, ge=0.0, le=1.0)
     risk: float = Field(default=0.15, ge=0.0, le=1.0)
 
@@ -332,13 +412,66 @@ class GenerationRequest(BaseModel):
     problem: TargetProblem
     weights: RankingWeights = Field(default_factory=RankingWeights)
     top_k_hypotheses: int = Field(default=10, ge=1, le=50)
+    allow_speculative: bool = Field(
+        default=False,
+        description=(
+            "ТЗ v2, раздел 3f, требование 6: пользователь явно согласился получить "
+            "гипотетическую версию при нехватке релевантных источников. Устанавливается "
+            "только повторным вызовом /generate после того, как первый вызов вернул "
+            "sufficient_sources=false — не выставляется автоматически."
+        ),
+    )
+
+
+class RerankRequest(BaseModel):
+    """Тело запроса POST /rerank.
+
+    ТЗ v2, раздел 3a, требование 7: пользователь может менять веса критериев
+    ранжирования в UI и мгновенно видеть пересчитанный порядок гипотез БЕЗ
+    повторного вызова LLM — /generate вызывается один раз, а дальнейшие
+    изменения весов идут через этот лёгкий эндпоинт, который лишь применяет
+    ranking/ranker.py к уже сгенерированным гипотезам (передаются клиентом
+    целиком, т.к. Streamlit хранит последний GenerationResponse в
+    st.session_state и не обязан заново читать их из storage)."""
+
+    hypotheses: list[Hypothesis]
+    weights: RankingWeights = Field(default_factory=RankingWeights)
 
 
 class GenerationResponse(BaseModel):
-    """Ответ POST /generate."""
+    """Ответ POST /generate.
+
+    ТЗ v2, раздел 3d (требование 2): структура ответа явно проходит все 5
+    этапов мыслительного процесса эксперта — domain_description,
+    assumptions_and_context и contradictions_and_gaps формируются ДО списка
+    hypotheses и должны отображаться в UI, а не быть скрытой внутренней
+    структурой."""
 
     problem_id: UUID
     request_id: UUID
+
+    domain_description: str = Field(
+        default="",
+        description="Этап 2: краткое резюме того, что известно по теме из найденных источников",
+    )
+    assumptions_and_context: list[str] = Field(
+        default_factory=list,
+        description="Этап 3: общие допущения о предметной области (не о конкретной гипотезе)",
+    )
+    contradictions_and_gaps: list[ContradictionOrGap] = Field(
+        default_factory=list,
+        description="Этап 4: противоречия между источниками и пробелы в знаниях",
+    )
+
+    sufficient_sources: bool = Field(
+        default=True,
+        description=(
+            "ТЗ v2, раздел 3f: False — retrieval нашёл меньше MIN_RELEVANCE_SCORE-"
+            "релевантных чанков, чем требуется. В этом случае hypotheses пусто (если "
+            "запрос не был сделан с allow_speculative=True), а warnings объясняет нехватку."
+        ),
+    )
+
     hypotheses: list[Hypothesis]
     warnings: list[str] = Field(
         default_factory=list,
@@ -347,15 +480,20 @@ class GenerationResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Лог метрик генерации (раздел 5 ТЗ для Claude Code)
+# Лог метрик генерации (раздел 5 ТЗ, требование 9)
 #
-# Добавлено сверх исходного контракта, т.к. на момент разработки в каталоге
-# проекта отсутствовал файл metrics_hypothesis_factory.xlsx, определяющий
-# точные названия столбцов листа «Лог запросов». Поля ниже названы по
-# перечислению из текста ТЗ (раздел 5) один в один; порядок и русские
-# заголовки для экспорта заданы в scripts/export_metrics.py и должны быть
-# сверены/переименованы, когда файл metrics_hypothesis_factory.xlsx станет
-# доступен (см. docs/decisions.md).
+# С версии v2 ТЗ файл metrics_hypothesis_factory.xlsx стал доступен в
+# каталоге проекта — поля и порядок ниже сверены с реальным листом
+# «Лог запросов» (заголовки колонок A-S) один в один: Дата, ID запроса,
+# Модель (Lite/Pro), Входные/Выходные/Кэшированные токены, Токены
+# инструментов, Стоимость запроса (руб — НЕ USD, как ошибочно предполагалось
+# в v1 до появления файла), Попыток до валидного JSON, Успех с 1-й попытки,
+# Гипотез сгенерировано/с обоснованием/прошедших проверку/отправлено на
+# верификацию/confirmed/rejected, Время генерации, Время анализа экспертом
+# вручную (новое — заполняется пользователем вручную, система не может его
+# знать), Комментарий эксперта. Поля is_speculative/sufficient_sources —
+# расширение сверх оригинального файла (ТЗ v2, раздел 3f/5) — см.
+# docs/decisions.md.
 # ---------------------------------------------------------------------------
 
 class MetricsLogEntry(BaseModel):
@@ -365,13 +503,20 @@ class MetricsLogEntry(BaseModel):
     request_id: UUID = Field(default_factory=uuid4, description="ID запроса генерации")
     problem_id: UUID = Field(description="Ссылка на TargetProblem")
     date: datetime = Field(default_factory=datetime.utcnow, description="Дата и время запроса")
-    model: str = Field(description="Имя модели (для мока — имя мок-профиля)")
+    model: str = Field(
+        description=(
+            "Категория модели по листу «Лог запросов»: 'Mock' (расширение "
+            "сверх оригинального файла, где допустимы только Lite/Pro), "
+            "'Lite' или 'Pro' — см. docs/decisions.md о выборе категории "
+            "для Qwen3-235B-A22B-FP8, которого нет в исходном тарифном листе."
+        )
+    )
 
     input_tokens: int = Field(default=0, ge=0, description="Входные токены")
     output_tokens: int = Field(default=0, ge=0, description="Выходные токены")
     cached_tokens: int = Field(default=0, ge=0, description="Кэшированные токены")
-    tool_tokens: int = Field(default=0, ge=0, description="Инструментальные токены")
-    cost_usd: float = Field(default=0.0, ge=0.0, description="Стоимость запроса, USD")
+    tool_tokens: int = Field(default=0, ge=0, description="Токены инструментов")
+    cost_rub: float = Field(default=0.0, ge=0.0, description="Стоимость запроса, руб")
 
     attempts_to_valid_json: int = Field(
         default=1, ge=1, description="Число попыток до получения валидного JSON"
@@ -395,8 +540,30 @@ class MetricsLogEntry(BaseModel):
     rejected_count: int = Field(default=0, ge=0, description="Число гипотез со статусом rejected")
 
     generation_time_sec: float = Field(default=0.0, ge=0.0, description="Время генерации, сек")
+    expert_manual_analysis_hours: float | None = Field(
+        default=None,
+        description=(
+            "Время, которое эксперт потратил бы на такой же анализ вручную, ч. "
+            "Система не может это измерить сама — поле заполняется пользователем "
+            "вручную в экспортированном файле (используется на листе «Дашборд» "
+            "для метрики сокращения времени анализа)."
+        ),
+    )
     expert_comment: str | None = Field(
         default=None, description="Комментарий эксперта (последний по времени на момент экспорта)"
+    )
+
+    is_speculative: bool = Field(
+        default=False,
+        description=(
+            "ТЗ v2, раздел 3f/5: True, если хотя бы одна гипотеза в этом запросе "
+            "имеет hypothesis_type='speculative'. Расширение сверх оригинального "
+            "metrics_hypothesis_factory.xlsx — см. docs/decisions.md."
+        ),
+    )
+    sufficient_sources: bool = Field(
+        default=True,
+        description="Значение GenerationResponse.sufficient_sources для этого запроса (расширение)",
     )
 
     is_mock: bool = Field(

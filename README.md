@@ -1,101 +1,117 @@
 # Фабрика гипотез
 
 Прототип системы генерации и ранжирования научно-технических гипотез для
-материаловедения/металлургии: пользователь описывает целевую проблему
-(например, «повысить жаропрочность сплава на 15%»), система находит
-релевантные фрагменты в загруженной базе знаний (реальный локальный
-embedding-поиск через Chroma), генерирует гипотезы с обоснованиями и
-ранжирует их по настраиваемым критериям (новизна, бизнес-эффект,
-реализуемость, риск). Эксперт просматривает ранжированный список и
-подтверждает или отклоняет гипотезы — это повышает доверие к
-использованным источникам.
+материаловедения/металлургии и химии: пользователь описывает целевую
+проблему (например, «повысить жаропрочность сплава на 15%»), система
+находит релевантные фрагменты в загруженной базе знаний (реальный локальный
+embedding-поиск через Chroma), проходит 5-этапный процесс анализа (разбор
+предметной области -> допущения -> противоречия и пробелы -> ранжированные
+гипотезы с картой верификации), а эксперт подтверждает или отклоняет
+гипотезы — это повышает доверие (`trust_weight`) к использованным
+источникам и влияет на будущий retrieval.
 
-> **Важно:** реальный вызов LLM в этой версии не подключён (см. раздел
-> [«Как подключить реальный LLM»](#как-подключить-реальный-llm) ниже).
-> Генерация гипотез, обоснований и извлечение сущностей работают на
-> `MockLLMClient` — детерминированной локальной имитации без сети,
-> тематически заточенной под материаловедение/металлургию. Retrieval
-> (поиск по базе знаний) при этом полностью реальный: используется
-> настоящая эмбеддинг-модель и настоящая векторная БД.
+> **LLM:** по умолчанию `LLM_PROVIDER=yandex` — реальный вызов Yandex AI
+> Studio (Qwen3-235B-A22B-FP8). Нужно только вписать свой
+> `YANDEX_CLOUD_API_KEY`/`YANDEX_CLOUD_FOLDER` в `.env` (см.
+> [«Как сменить модель/провайдера»](#как-сменить-модельпровайдера)).
+> `MockLLMClient` (детерминированная локальная имитация без сети и без
+> затрат) никуда не делся — используется в автотестах (`pytest`) и как
+> ручной fallback (`LLM_PROVIDER=mock`), если ключ Yandex временно
+> недоступен, но НЕ является поведением приложения по умолчанию.
+> Retrieval при этом **всегда** реальный: настоящая мультиязычная
+> embedding-модель и настоящая векторная БД, независимо от LLM_PROVIDER.
 
-## Статус деплоя
-
-Система **пока не задеплоена по публичной ссылке** — подробности, причина
-и чек-лист см. в [`docs/deployment.md`](docs/deployment.md). Также см.
-[`docs/decisions.md`](docs/decisions.md) — там же зафиксировано, что код
-не был исполнен (нет доступа к исполняемой среде на момент разработки),
-поэтому перед реальным использованием нужно пройти шаги из раздела
-«Быстрый старт» ниже и убедиться, что всё действительно работает.
-
-## Быстрый старт (Docker, рекомендуется)
+## Быстрый локальный запуск
 
 ```bash
-cp env.example .env        # уже подготовлен .env с LLM_PROVIDER=mock — можно использовать как есть
+cp env.example .env
+# откройте .env и впишите свои YANDEX_CLOUD_API_KEY / YANDEX_CLOUD_FOLDER
+# (см. раздел "Как сменить модель/провайдера" ниже) — без них backend
+# упадёт с понятной ошибкой при первом вызове /generate.
 docker-compose up --build
+docker-compose exec backend python -m scripts.seed_demo_data   # тестовые документы ru/en/zh
 ```
 
-- Backend (FastAPI, документация Swagger): http://localhost:8000/docs
+- Backend (FastAPI, Swagger): http://localhost:8000/docs
 - Frontend (Streamlit): http://localhost:8501
 
-Чтобы в базе знаний сразу были тестовые документы для проверки retrieval:
-
-```bash
-docker-compose exec backend python -m scripts.seed_demo_data
-```
-
-## Быстрый старт (без Docker)
+Без Docker:
 
 ```bash
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp env.example .env
-python -m scripts.seed_demo_data      # наполнить базу знаний тестовыми документами
+cp env.example .env   # и впишите свой Yandex-ключ, см. выше
+python -m scripts.seed_demo_data
 uvicorn src.api.main:app --host 0.0.0.0 --port 8000 &
 streamlit run frontend/app.py --server.port 8501
 ```
 
+Если ключа под рукой пока нет — временно поставьте `LLM_PROVIDER=mock` в
+`.env`, чтобы проверить UI/retrieval/фидбэк без реального LLM.
+
+**Перед деплоем** обязательно пройдите проверку из
+[`docs/local_test_report.md`](docs/local_test_report.md) — там же список
+шагов, которые стоит подтвердить именно на вашей машине (реальная
+embedding-модель качает веса при первом запуске, ~470 МБ).
+
 ## Тесты
 
 ```bash
-pytest                        # быстрые тесты (не требуют интернета/загрузки моделей)
-RUN_SLOW_TESTS=1 pytest -m slow   # тесты реального embedding+retrieval (нужен интернет при первом запуске)
+pytest -q                        # быстрые тесты на MockLLMClient (не требуют интернета/ключа Yandex)
+RUN_SLOW_TESTS=1 pytest -q tests/test_embeddings_and_retrieval.py   # реальный embedding+retrieval
 ```
+
+Автотесты всегда используют `MockLLMClient` (детерминированно, без
+расходов на реальные вызовы) независимо от `LLM_PROVIDER` в `.env` —
+`llm_client_dependency` в тестах подменяется явно. Текущий статус (см.
+`docs/local_test_report.md` для деталей): 35 passed + 2 skipped (по
+дизайну, нужен `RUN_SLOW_TESTS=1`) в песочнице разработки без Docker; на
+машине пользователя со всеми зависимостями должны проходить все 38.
 
 ## Структура проекта
 
 ```
-models/schemas.py          — единая модель данных (pydantic), контракт между всеми модулями
-src/config.py               — чтение конфигурации из .env
-src/llm/                    — LLMClient (абстракция), MockLLMClient, заготовка YandexLLMClient
-src/ingestion/               — загрузка (.txt/.pdf/.docx/.csv) и чанкинг документов
-src/embeddings/               — обёртка над sentence-transformers (реальная embedding-модель)
-src/retrieval/                — Chroma (persistent) + multi-query retrieval
-src/ranking/                  — взвешенное ранжирование + оценка неопределённости
-src/storage/                   — SQLite-хранилище (problems/sources/entities/hypotheses/feedback)
-src/feedback/                  — приём фидбэка эксперта, обновление trust_weight источников
-src/metrics/                   — CSV-лог метрик генерации (раздел 5 ТЗ)
-src/rag_core/                  — оркестрация полного пайплайна генерации
-src/api/                       — FastAPI-приложение и роуты
-frontend/app.py                — Streamlit UI
-scripts/export_metrics.py      — экспорт лога метрик в .xlsx (лист «Лог запросов»)
-scripts/seed_demo_data.py      — наполнение базы знаний тестовыми документами
-data/raw/demo_*.txt             — тестовые документы по металлургии для демо retrieval
-tests/                          — pytest
-docs/decisions.md               — архитектурные решения и допущения
-docs/deployment.md              — статус и инструкция по деплою
+models/schemas.py            — единая модель данных (pydantic), контракт между всеми модулями
+src/config.py                 — чтение конфигурации из .env
+src/llm/
+  client.py                    — LLMClient (абстракция), MockLLMClient, YandexLLMClient
+  yandex_prompt.py              — системный промпт для реального LLM (5-этапный процесс, Приложение A ТЗ v2)
+  mock_data.py                  — детерминированные архетипы гипотез (ru/en/zh, металлургия+химия)
+  factory.py                    — выбор клиента по LLM_PROVIDER (по умолчанию yandex)
+src/ingestion/                 — загрузка (.txt/.pdf/.docx/.csv), чанкинг, определение языка (ru/en/zh)
+src/embeddings/                 — обёртка над sentence-transformers (реальная embedding-модель)
+src/retrieval/                  — Chroma (persistent) + multi-query + trust-взвешенный retrieval
+src/ranking/                    — взвешенное ранжирование + оценка неопределённости
+src/storage/                     — SQLite-хранилище (problems/sources/entities/hypotheses/feedback)
+src/feedback/
+  feedback_store.py               — приём фидбэка эксперта
+  retraining_loop.py               — обновление trust_weight источников по фидбэку
+src/metrics/                     — CSV-лог метрик генерации (раздел 5 ТЗ)
+src/rag_core/                     — оркестрация полного пайплайна: retrieval -> проверка достаточности -> LLM -> ранжирование -> метрики
+src/api/                          — FastAPI-приложение и роуты (/generate, /rerank, /sources, /feedback, /metrics)
+frontend/app.py                   — Streamlit UI
+scripts/export_metrics.py         — экспорт лога метрик в копию реального metrics_hypothesis_factory.xlsx
+scripts/seed_demo_data.py         — наполнение базы знаний тестовыми документами (ru/en/zh)
+data/raw/demo_*.txt                — тестовые документы для демо retrieval
+tests/                             — pytest (юнит + сквозные API-тесты, всегда на MockLLMClient)
+docs/decisions.md                  — архитектурные решения и допущения (v1 + v2)
+docs/deployment.md                 — статус и инструкция по деплою
+docs/local_test_report.md          — результаты обязательной локальной проверки перед деплоем (ТЗ v2)
 ```
 
 ## Логирование метрик (раздел 5 ТЗ)
 
 Каждый вызов `POST /generate` пишет одну строку в `data/metrics_log.csv`
-(поля — см. `models.schemas.MetricsLogEntry`): токены, стоимость (для мока
-— условная оценка по длине текста, помечено `is_mock=true`), число попыток
-до валидного JSON, число сгенерированных/обоснованных/прошедших проверку
-гипотез и т.д. При получении фидбэка (`POST /feedback`) в этой же строке
-пересчитываются `confirmed_count`/`rejected_count`.
+(поля — см. `models.schemas.MetricsLogEntry`): токены, стоимость в рублях
+(для мока — условная оценка по длине текста, помечено `is_mock=true`; для
+реального Yandex-вызова — по фактическим токенам и тарифу из `.env`),
+число попыток до валидного JSON, число сгенерированных/обоснованных/
+прошедших проверку гипотез и т.д. При получении фидбэка (`POST /feedback`)
+в этой же строке пересчитываются `confirmed_count`/`rejected_count`.
 
-Экспорт в формат, готовый для вставки в лист «Лог запросов»
-`metrics_hypothesis_factory.xlsx`:
+Экспорт **в копию реального** `metrics_hypothesis_factory.xlsx` (заголовки
+сверены один в один с листом «Лог запросов», строки-примеры 4-6 и листы
+«Дашборд»/«Тарифы и допущения» сохраняются):
 
 ```bash
 python -m scripts.export_metrics
@@ -103,57 +119,69 @@ python -m scripts.export_metrics
 curl http://localhost:8000/metrics/export -o metrics_export.xlsx
 ```
 
-**Оговорка:** файл `metrics_hypothesis_factory.xlsx` отсутствовал в
-каталоге проекта на момент разработки — названия столбцов при экспорте
-основаны на дословном перечислении полей из текста ТЗ, а не сверены один в
-один с оригинальным файлом. См. `docs/decisions.md`, п.1, что нужно
-поправить, когда файл появится.
+## Как сменить модель/провайдера
 
-## Как подключить реальный LLM
+Провайдер выбирается переменной `LLM_PROVIDER` в `.env`:
 
-Сейчас `LLM_PROVIDER=mock` в `.env` — все гипотезы генерируются локально,
-без сети и без затрат. Когда вы купите доступ к LLM (например, Yandex AI
-Studio или Anthropic), подключение займёт примерно **10-15 минут**:
+| `LLM_PROVIDER` | Поведение |
+|---|---|
+| `yandex` (по умолчанию, или `real`) | `YandexLLMClient` — реальный вызов Yandex AI Studio |
+| `mock` | `MockLLMClient` — без сети, без затрат, детерминированные архетипы гипотез (используется во всех автотестах) |
 
-1. **Получите API-ключ** у выбранного провайдера:
-   - Yandex AI Studio / Yandex Foundation Models:
-     https://yandex.cloud/ru/docs/foundation-models/
-   - Anthropic (Claude): https://docs.claude.com/
-2. **Впишите ключ в `.env`** (не в `env.example` — этот файл только
-   шаблон и не должен содержать реальных секретов):
+### Настройка реального LLM (Yandex AI Studio)
+
+1. Получите/используйте свой API-ключ и `folder_id` в консоли Yandex Cloud
+   (AI Studio / Foundation Models): https://yandex.cloud/ru/docs/foundation-models/
+2. **Впишите их только в `.env`, открыв файл напрямую в редакторе на своей
+   машине** (никогда не в `env.example`, код, README или чат — см.
+   критическое требование в `env.example` и `docs/decisions.md`, раздел
+   v2.9):
    ```
-   YANDEX_API_KEY=ваш_ключ        # если выбрали Yandex
-   # или
-   ANTHROPIC_API_KEY=ваш_ключ     # если выбрали Anthropic/Claude
-   ```
-3. **Реализуйте два метода** в `src/llm/client.py`, класс
-   `YandexLLMClient` (переименуйте класс при желании, если провайдер
-   другой): `generate_hypotheses(...)` и `extract_entities(...)`.
-   Внутри класса уже есть docstring-подсказка со структурой запроса и
-   ссылкой на документацию — нужно превратить комментарий в реальный
-   вызов SDK провайдера и распарсить ответ в `list[Hypothesis]` /
-   `list[Entity]` (используйте structured output/function calling с
-   JSON-схемой из `Hypothesis.model_json_schema()`, чтобы не парсить
-   свободный текст руками). Обязательно проставьте `is_mock=False` в
-   возвращаемых метриках вызова.
-4. **Переключите провайдера** в `.env`:
-   ```
+   YANDEX_CLOUD_API_KEY=ваш_ключ
+   YANDEX_CLOUD_FOLDER=ваш_folder_id
    LLM_PROVIDER=yandex
    ```
-   (или `anthropic`/`real` — см. `src/llm/factory.py::_SUPPORTED_REAL_PROVIDERS`,
-   при необходимости добавьте туда имя своего провайдера).
-5. Перезапустите backend (`docker-compose restart backend` или
-   `docker-compose up -d --build backend`). Готово — `/generate` теперь
-   будет вызывать реальный LLM.
+3. (Опционально) смените модель — по умолчанию
+   `YANDEX_CLOUD_MODEL=qwen3-235b-a22b-fp8/latest`. Любая другая модель,
+   доступная в вашем каталоге Yandex AI Studio через Responses API,
+   подставляется тем же образом (`gpt://{folder_id}/{model_name}` внутри
+   `src/llm/client.py::YandexLLMClient`).
+4. Перезапустите backend:
+   ```
+   docker-compose restart backend
+   # или: docker-compose up -d --build backend
+   # без Docker: перезапустите процесс uvicorn
+   ```
+5. Проверьте: `GET /health` должен показать `llm_provider: "yandex"`, а
+   первый вызов `/generate` — появиться в `/metrics/log` со строкой,
+   где `model="Pro"` и `is_mock=false`.
 
-**Пока `YandexLLMClient` не реализован, переключение `LLM_PROVIDER` на
-что-либо кроме `mock` приведёт к ошибке `NotImplementedError` при первом
-вызове `/generate` — это ожидаемое поведение, а не баг** (раздел 4 ТЗ:
-система не должна случайно делать платные вызовы до того, как пользователь
-сам решит подключить провайдера).
+Если ключ не задан, а `LLM_PROVIDER=yandex` — при первом вызове
+`/generate` вернётся понятная ошибка (`YandexLLMClient требует
+YANDEX_CLOUD_API_KEY и YANDEX_CLOUD_FOLDER`), а не тихий сбой; система не
+делает платные вызовы без явно заданного ключа.
+
+### Временный откат на mock (без ключа)
+
+Если нужно проверить UI/retrieval/фидбэк без реального LLM (например, ключ
+закончился по лимиту или временно недоступен) — поставьте `LLM_PROVIDER=mock`
+в `.env` и перезапустите backend. Все остальные компоненты (retrieval,
+ranking, фидбэк, метрики) работают одинаково в обоих режимах — отличается
+только источник самих гипотез.
+
+### Подключение другого провайдера (не Yandex)
+
+`src/llm/client.py::LLMClient` — абстрактный базовый класс с одним методом
+`generate_hypotheses(request, chunks, sources_by_id) -> (GenerationResponse,
+GenerationCallStats)`. Чтобы добавить, например, Anthropic/Claude:
+реализуйте новый класс по этому контракту (используйте JSON-схему
+`GenerationResponse.model_json_schema()` для structured output/tool use,
+чтобы не парсить свободный текст руками), зарегистрируйте его в
+`src/llm/factory.py::get_llm_client()` по имени провайдера.
 
 ## Известные ограничения
 
 См. `docs/decisions.md`, раздел 11 — коротко: нет аутентификации на
 API/UI, SQLite не рассчитана на несколько worker-процессов одновременно,
-нет rate-limiting. Всё это осознанно вне scope этой сессии (раздел 8 ТЗ).
+нет rate-limiting (особенно важно теперь, когда `/generate` по умолчанию
+вызывает платный реальный LLM). Всё это осознанно вне scope прототипа.

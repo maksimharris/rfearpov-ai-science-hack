@@ -62,6 +62,25 @@ DEMO_DOCS = [
         "source_type": SourceType.experiment_data,
         "language": "ru",
     },
+    {
+        # ТЗ v2, раздел 3b: тестовый корпус минимум по одному документу на
+        # трёх языках (ru/en/zh) — этот и следующий документ покрывают
+        # английский и китайский, тематика химия/металлургия (не полимеры).
+        "file": "demo_05_corrosion_inhibitor_en.txt",
+        "title": "Effect of Imidazoline-Based Corrosion Inhibitors on Carbon Steel in Acidic Media",
+        "authors": ["J. Whitfield", "R. Alvarez"],
+        "date": date(2022, 2, 10),
+        "source_type": SourceType.article,
+        "language": "en",
+    },
+    {
+        "file": "demo_06_steel_quenching_zh.txt",
+        "title": "水淬工艺参数对中碳钢淬透性影响的研究",
+        "authors": ["王强", "李明"],
+        "date": date(2020, 5, 18),
+        "source_type": SourceType.experiment_data,
+        "language": "zh",
+    },
 ]
 
 

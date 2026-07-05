@@ -21,6 +21,7 @@ from src.api.dependencies import storage_dependency, vector_store_dependency
 from src.config import settings
 from src.ingestion.chunking import chunk_text
 from src.ingestion.loaders import UnsupportedFileTypeError, load_document, supported_extensions
+from src.ingestion.parsers import detect_language
 from src.retrieval.vector_store import VectorStore
 from src.storage.db import Storage
 
@@ -34,7 +35,13 @@ def upload_source(
     source_type: SourceType = Form(...),
     authors: str = Form(""),
     date: str | None = Form(None),
-    language: str = Form("ru"),
+    language: str = Form(
+        "",
+        description=(
+            "Код языка (ru/en/zh). Если оставить пустым — определяется "
+            "автоматически по тексту документа (ТЗ v2, раздел 3b)."
+        ),
+    ),
     storage: Storage = Depends(storage_dependency),
     vector_store: VectorStore = Depends(vector_store_dependency),
 ) -> Source:
@@ -65,12 +72,14 @@ def upload_source(
         except ValueError:
             raise HTTPException(status_code=400, detail="date должен быть в формате YYYY-MM-DD")
 
+    detected_language = language.strip() or detect_language(text)
+
     source = Source(
         title=title,
         authors=[a.strip() for a in authors.split(",") if a.strip()],
         date=parsed_date,
         source_type=source_type,
-        language=language,
+        language=detected_language,
         file_path=str(dest_path),
     )
 

@@ -4,10 +4,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from models.schemas import GenerationRequest, GenerationResponse, Hypothesis
+from models.schemas import GenerationRequest, GenerationResponse, Hypothesis, RerankRequest
 from src.api.dependencies import llm_client_dependency, storage_dependency, vector_store_dependency
 from src.llm.client import LLMClient
 from src.rag_core.hypothesis_generator import generate
+from src.ranking.ranker import rank_hypotheses
 from src.retrieval.vector_store import VectorStore
 from src.storage.db import Storage
 
@@ -22,6 +23,15 @@ def generate_hypotheses(
     vector_store: VectorStore = Depends(vector_store_dependency),
 ) -> GenerationResponse:
     return generate(request, llm_client=llm_client, storage=storage, vector_store=vector_store)
+
+
+@router.post("/rerank", response_model=list[Hypothesis])
+def rerank_hypotheses(request: RerankRequest) -> list[Hypothesis]:
+    """ТЗ v2, раздел 3a, требование 7: пересчитать final_rank_score и порядок
+    гипотез по новым весам без обращения к LLM/retrieval - чистая функция
+    над уже сгенерированными гипотезами, дешёвая и мгновенная, поэтому
+    Streamlit может звать её на каждое изменение слайдера."""
+    return rank_hypotheses(request.hypotheses, request.weights)
 
 
 @router.get("/hypotheses/{problem_id}", response_model=list[Hypothesis])

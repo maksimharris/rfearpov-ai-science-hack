@@ -1,36 +1,41 @@
 """
 src/llm/client.py
 
-Слой абстракции над LLM-провайдером.
+Слой абстракции над LLM-провайдером (ТЗ v2, раздел 4).
 
-КРИТИЧЕСКОЕ ОГРАНИЧЕНИЕ (раздел 4 ТЗ для Claude Code): в этой кодовой базе
-не должно быть ни одного реального сетевого вызова к какому-либо LLM API.
-`MockLLMClient` работает полностью локально и детерминированно (без сети).
-`YandexLLMClient` — заглушка с `NotImplementedError`, чтобы пользователь
-мог подключить реальный провайдер самостоятельно, когда купит API-ключ
-(см. README.md, раздел "Как подключить реальный LLM").
+С версии v2 ограничение на реальный вызов LLM СНЯТО — пользователь
+предоставил рабочий ключ Yandex AI Studio. YandexLLMClient делает
+реальные сетевые вызовы (OpenAI-совместимый Responses API). MockLLMClient
+остаётся полностью рабочим и поддерживается для тестов/CI/локальной
+отладки без расхода токенов — переключение через LLM_PROVIDER=mock.
 
-Выбор активного клиента управляется переменной окружения LLM_PROVIDER
-(см. src/config.py): "mock" (по умолчанию) или "yandex"/"real".
+Контракт (ТЗ v2, раздел 4.2): generate_hypotheses(request, chunks,
+sources_by_id) -> (GenerationResponse, GenerationCallStats). Возврат
+GenerationCallStats отдельно от GenerationResponse — осознанное отклонение
+от буквальной сигнатуры в тексте ТЗ (там указано "-> GenerationResponse"):
+токены/стоимость/число попыток нужны для лога метрик (раздел 5), но не
+являются частью доменного контракта ответа генерации, поэтому вынесены в
+отдельную структуру, как и в v1. См. docs/decisions.md.
 """
 
 from __future__ import annotations
 
 import abc
+import json
 import time
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from models.schemas import (
     Chunk,
-    Direction,
-    Entity,
-    EntityType,
+    ContradictionOrGap,
+    GenerationRequest,
+    GenerationResponse,
     Hypothesis,
     Source,
-    TargetProblem,
+    VerificationStep,
 )
-from src.llm.mock_data import direction_verb, make_rng, pick_templates
+from src.input_processing.problem_parser import detect_problem_language
 from src.llm import mock_data as _md
 
 
@@ -46,7 +51,7 @@ class GenerationCallStats:
     output_tokens: int = 0
     cached_tokens: int = 0
     tool_tokens: int = 0
-    cost_usd: float = 0.0
+    cost_rub: float = 0.0
     attempts_to_valid_json: int = 1
     success_on_first_attempt: bool = True
     generation_time_sec: float = 0.0
@@ -54,280 +59,398 @@ class GenerationCallStats:
 
 
 class LLMClient(abc.ABC):
-    """Абстрактный интерфейс LLM-клиента. Все реализации (мок и реальные)
-    обязаны придерживаться этой сигнатуры, чтобы rag_core не знал, с каким
-    именно провайдером работает."""
+    """Абстрактный интерфейс LLM-клиента."""
 
     @abc.abstractmethod
     def generate_hypotheses(
         self,
-        problem: TargetProblem,
+        request: GenerationRequest,
         chunks: list[Chunk],
         sources_by_id: dict[UUID, Source],
-        top_k: int,
-    ) -> tuple[list[Hypothesis], GenerationCallStats]:
-        """Сгенерировать до `top_k` гипотез на основе целевой проблемы и
-        найденных чанков. Возвращает гипотезы БЕЗ проставленных
-        final_rank_score/uncertainty (это заполняют ranking-модули) и
-        метрики вызова для лога."""
-        raise NotImplementedError
-
-    @abc.abstractmethod
-    def extract_entities(
-        self,
-        chunks: list[Chunk],
-        sources_by_id: dict[UUID, Source],
-    ) -> list[Entity]:
-        """Извлечь сущности (материалы/параметры/процессы/свойства) из
-        переданных чанков."""
+    ) -> tuple[GenerationResponse, GenerationCallStats]:
+        """Провести полный 5-этапный анализ (ТЗ v2, раздел 3d, Приложение A)
+        и вернуть GenerationResponse + метрики вызова для лога."""
         raise NotImplementedError
 
 
-# ---------------------------------------------------------------------------
-# MockLLMClient — полностью рабочая локальная реализация без сети
-# ---------------------------------------------------------------------------
+_INSUFFICIENT_WARNING = {
+    "ru": "Недостаточно релевантных источников по запросу: в базе знаний нет (или почти нет) документов по теме «{prop}»/«{obj}». Загрузите документы по теме или запросите гипотетическую версию.",
+    "en": 'Not enough relevant sources for this query: the knowledge base has little or no material on "{prop}"/"{obj}". Upload relevant documents or request a speculative version.',
+    "zh": "与该查询相关的文献不足：知识库中几乎没有关于「{prop}」/「{obj}」的资料。请上传相关文献，或请求生成推测性版本。",
+}
 
-_TOKENS_PER_CHAR_RU = 1 / 3.2  # грубая оценка: ~3.2 символа на токен для русского текста
-_MOCK_PRICE_PER_1K_INPUT_USD = 0.003   # условная величина для оценки "как если бы" — НЕ реальный тариф
-_MOCK_PRICE_PER_1K_OUTPUT_USD = 0.015  # условная величина для оценки "как если бы" — НЕ реальный тариф
+_SPECULATIVE_PREFIX = {
+    "ru": "Гипотеза сформирована без достаточной опоры на источники ввиду их нехватки: ",
+    "en": "This hypothesis was formed without sufficient support from sources, due to a lack of relevant literature: ",
+    "zh": "由于缺乏足够的相关文献支持，本假设在没有充分文献依据的情况下形成：",
+}
+
+_DOMAIN_DESCRIPTION_TEMPLATE = {
+    "ru": "Проанализировано источников: {n}. Тема: «{prop}» применительно к «{obj}». {snippet}",
+    "en": 'Analyzed {n} source(s). Topic: "{prop}" as applied to "{obj}". {snippet}',
+    "zh": "已分析文献{n}篇。主题:「{obj}」的「{prop}」。{snippet}",
+}
+_DOMAIN_DESCRIPTION_SPECULATIVE = {
+    "ru": "Релевантных источников в базе знаний не найдено — раздел сформирован на основе общих знаний домена металлургии/химии, без опоры на конкретные документы.",
+    "en": "No relevant sources were found in the knowledge base — this section is based on general metallurgy/chemistry domain knowledge, not specific documents.",
+    "zh": "知识库中未找到相关文献——本部分基于冶金/化学领域的一般知识，而非具体文献。",
+}
+_SNIPPET_JOIN_LEAD = {"ru": "Источники: ", "en": "Sources: ", "zh": "文献来源："}
+
+_ASSUMPTIONS_CONTEXT = {
+    "ru": [
+        "Базовый состав/условия процесса для «{obj}» не содержат примесей или отклонений, критично влияющих на предложенные механизмы",
+        "Предложенные механизмы применимы в диапазоне условий, типичном для промышленной, а не только лабораторной эксплуатации",
+    ],
+    "en": [
+        'The baseline composition/process conditions for "{obj}" contain no impurities or deviations that would critically affect the proposed mechanisms',
+        "The proposed mechanisms are applicable in conditions typical of industrial, not only laboratory, operation",
+    ],
+    "zh": [
+        "「{obj}」的基础成分/工艺条件不含会严重影响所提机制的杂质或偏差",
+        "所提机制适用于工业运行的典型条件，而不仅限于实验室条件",
+    ],
+}
+
+_GAP_DESCRIPTION = {
+    "ru": "Источники не описывают одновременное применение нескольких предложенных механизмов для «{obj}» — это пробел в текущей базе знаний.",
+    "en": 'The sources do not describe combined application of the proposed mechanisms for "{obj}" — a gap in the current knowledge base.',
+    "zh": "现有文献未描述针对「{obj}」同时应用多种所提机制的情况——这是当前知识库中的一个空白。",
+}
+
+_JUSTIFICATION_LEAD = {
+    "ru": "Источник «{title}» ({type}, {year}): «{quote}».",
+    "en": 'Source "{title}" ({type}, {year}): "{quote}".',
+    "zh": "来源《{title}》（{type}, {year}）：「{quote}」。",
+}
+
+
+_TOKENS_PER_CHAR = 1 / 3.2
+_MOCK_PRICE_RUB_PER_1K_INPUT = 0.2
+_MOCK_PRICE_RUB_PER_1K_OUTPUT = 0.2
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, int(len(text) * _TOKENS_PER_CHAR_RU))
+    return max(1, int(len(text) * _TOKENS_PER_CHAR))
 
 
 class MockLLMClient(LLMClient):
-    """Локальная имитация LLM для генерации гипотез по материаловедению/
-    металлургии. Не делает сетевых вызовов. Используется по умолчанию
-    (LLM_PROVIDER=mock) для демо и для проверки всего пайплайна."""
+    """Локальная имитация LLM для генерации гипотез по металлургии/химии
+    (ТЗ v2). Не делает сетевых вызовов."""
 
-    model_name = "mock-materials-hypothesis-v1"
+    model_name = "mock-materials-chemistry-hypothesis-v2"
 
     def generate_hypotheses(
         self,
-        problem: TargetProblem,
+        request: GenerationRequest,
         chunks: list[Chunk],
         sources_by_id: dict[UUID, Source],
-        top_k: int,
-    ) -> tuple[list[Hypothesis], GenerationCallStats]:
+    ) -> tuple[GenerationResponse, GenerationCallStats]:
         t0 = time.perf_counter()
+        problem = request.problem
+        lang = _md.resolve_lang(detect_problem_language(problem))
 
-        rng = make_rng(f"{problem.id}:{len(chunks)}")
-        n_hyp = min(top_k, max(3, min(6, len(_md.MECHANISM_TEMPLATES))))
-        templates = pick_templates(rng, n_hyp)
+        if not chunks and not request.allow_speculative:
+            response = GenerationResponse(
+                problem_id=problem.id,
+                request_id=uuid4(),
+                domain_description="",
+                assumptions_and_context=[],
+                contradictions_and_gaps=[],
+                sufficient_sources=False,
+                hypotheses=[],
+                warnings=[
+                    _INSUFFICIENT_WARNING[lang].format(
+                        prop=problem.target_property, obj=problem.target_object
+                    )
+                ],
+            )
+            elapsed = time.perf_counter() - t0
+            stats = GenerationCallStats(
+                model=self.model_name,
+                input_tokens=_estimate_tokens(problem.raw_text),
+                output_tokens=_estimate_tokens(response.warnings[0]),
+                generation_time_sec=round(elapsed, 4),
+                is_mock=True,
+            )
+            return response, stats
 
-        input_text_for_estimate = problem.raw_text + " ".join(c.text for c in chunks)
+        speculative = not chunks and request.allow_speculative
+
+        rng = _md.make_rng(f"{problem.id}:{len(chunks)}:{speculative}")
+        n_hyp = min(request.top_k_hypotheses, max(3, min(6, request.top_k_hypotheses or 6)))
+        n_hyp = max(3, min(n_hyp, 6))
+        domain_hint = _md.classify_domain(
+            problem.raw_text, problem.target_property, problem.target_object, problem.domain or ""
+        )
+        archetypes = _md.pick_archetypes(rng, n_hyp, lang, domain_hint)
+
         hypotheses: list[Hypothesis] = []
         output_text_total = ""
+        distinct_source_ids: set[UUID] = set()
 
-        # эмулируем 1-2 попытки получения валидного JSON, чтобы лог метрик
-        # выглядел реалистично (иногда structured-output парсится не с первого раза)
-        attempts = 1 if rng.random() > 0.15 else 2
+        for archetype in archetypes:
+            agent = _md.pick_agent(rng, lang, archetype.domain)
+            method = _md.pick_method(rng, lang, archetype.domain)
+            direction_verb = _md.direction_verb(problem.direction, lang)
 
-        available_chunks = chunks if chunks else []
-
-        for tpl in templates:
-            additive = rng.choice(_md._ADDITIVES)
-            surface_method = rng.choice(_md._SURFACE_METHODS)
-
-            text = tpl.text_template.format(
+            text = archetype.text_template.format(
                 target_object=problem.target_object,
                 target_property=problem.target_property,
-                direction_verb=direction_verb(problem.direction),
-                additive=additive,
-                surface_method=surface_method,
+                direction_verb=direction_verb,
+                agent=agent,
+                method=method,
             )
+            mechanism = archetype.mechanism
 
-            # выбираем 1-2 чанка для обоснования (если они есть)
-            cited_chunks = (
-                rng.sample(available_chunks, k=min(2, len(available_chunks)))
-                if available_chunks
-                else []
-            )
-            cited_source_ids = list({c.source_id for c in cited_chunks})
-
-            if cited_chunks:
-                justification_parts = []
+            if speculative:
+                justification = _SPECULATIVE_PREFIX[lang] + text
+                cited_source_ids: list[UUID] = []
+            else:
+                cited_chunks = rng.sample(chunks, k=min(2, len(chunks)))
+                cited_source_ids = list({c.source_id for c in cited_chunks})
+                distinct_source_ids.update(cited_source_ids)
+                parts = []
                 for chunk in cited_chunks:
                     src = sources_by_id.get(chunk.source_id)
-                    src_title = src.title if src else "неизвестный источник"
-                    src_type = src.source_type.value if src else "n/a"
-                    src_year = src.date.year if (src and src.date) else "н/д"
+                    title = src.title if src else "?"
+                    stype = src.source_type.value if src else "n/a"
+                    year = src.date.year if (src and src.date) else "n/a"
                     quote = chunk.text.strip().replace("\n", " ")
                     if len(quote) > 220:
                         quote = quote[:220].rsplit(" ", 1)[0] + "…"
-                    justification_parts.append(
-                        tpl.justification_template.format(
-                            source_title=src_title,
-                            source_type=src_type,
-                            source_year=src_year,
-                            quote=quote,
-                        )
+                    parts.append(
+                        _JUSTIFICATION_LEAD[lang].format(title=title, type=stype, year=year, quote=quote)
                     )
-                justification = " ".join(justification_parts)
-            else:
-                justification = (
-                    "В базе знаний пока нет источников, напрямую релевантных "
-                    "запросу — гипотеза сформирована на основе общего "
-                    "механизма из типовых случаев для данного класса "
-                    "материалов. Рекомендуется загрузить дополнительную "
-                    "литературу по теме и повторить генерацию."
+                justification = " ".join(parts)
+
+            verification_plan = [
+                VerificationStep(
+                    step_number=i + 1,
+                    description=step.description.format(
+                        target_object=problem.target_object,
+                        target_property=problem.target_property,
+                        agent=agent,
+                        method=method,
+                    ),
+                    required_resources=[
+                        r.format(agent=agent, method=method) for r in step.required_resources
+                    ],
+                    success_criteria=step.success_criteria.format(
+                        target_property=problem.target_property
+                    ),
+                    failure_criteria=step.failure_criteria,
                 )
+                for i, step in enumerate(archetype.verification_steps)
+            ]
 
             jitter = lambda base: max(0.0, min(10.0, base + rng.uniform(-1.2, 1.2)))
+            novelty, business, feasibility, risk = _md.BASE_SCORES[archetype.key]
 
             hyp = Hypothesis(
                 problem_id=problem.id,
+                hypothesis_type="speculative" if speculative else "evidence_based",
                 text=text,
-                mechanism=tpl.mechanism_ru,
-                assumptions=list(tpl.assumptions),
+                mechanism=mechanism,
+                assumptions=[a.format(obj=problem.target_object) if "{obj}" in a else a for a in archetype.assumptions],
                 justification=justification,
                 cited_source_ids=cited_source_ids,
-                entity_ids=[],
-                score_novelty=jitter(tpl.base_novelty),
-                score_business_impact=jitter(tpl.base_business_impact),
-                score_feasibility=jitter(tpl.base_feasibility),
-                score_risk=jitter(tpl.base_risk),
+                mentioned_entity_names=list(dict.fromkeys([problem.target_object, problem.target_property, agent])),
+                score_novelty=jitter(novelty),
+                score_business_impact=jitter(business),
+                score_feasibility=jitter(feasibility),
+                score_risk=jitter(risk),
+                verification_plan=verification_plan,
             )
             hypotheses.append(hyp)
-            output_text_total += text + justification + tpl.mechanism_ru
+            output_text_total += text + justification + mechanism
+
+        if speculative:
+            domain_description = _DOMAIN_DESCRIPTION_SPECULATIVE[lang]
+            assumptions_and_context = [a.format(obj=problem.target_object) for a in _ASSUMPTIONS_CONTEXT[lang]]
+            contradictions_and_gaps: list[ContradictionOrGap] = []
+        else:
+            titles = [sources_by_id[sid].title for sid in distinct_source_ids if sid in sources_by_id]
+            snippet = (_SNIPPET_JOIN_LEAD[lang] + "; ".join(titles[:3])) if titles else ""
+            domain_description = _DOMAIN_DESCRIPTION_TEMPLATE[lang].format(
+                n=len(distinct_source_ids), prop=problem.target_property, obj=problem.target_object, snippet=snippet
+            )
+            assumptions_and_context = [a.format(obj=problem.target_object) for a in _ASSUMPTIONS_CONTEXT[lang]]
+            contradictions_and_gaps = []
+            if len(distinct_source_ids) >= 2:
+                contradictions_and_gaps.append(
+                    ContradictionOrGap(
+                        type="gap",
+                        description=_GAP_DESCRIPTION[lang].format(obj=problem.target_object),
+                        source_ids_involved=list(distinct_source_ids)[:2],
+                    )
+                )
+
+        speculative_warning = {
+            "ru": "Гипотезы сгенерированы в гипотетическом (speculative) режиме без опоры на источники.",
+            "en": "Hypotheses were generated in speculative mode, without support from sources.",
+            "zh": "假设以推测模式生成，未依据具体文献。",
+        }
+
+        response = GenerationResponse(
+            problem_id=problem.id,
+            request_id=uuid4(),
+            domain_description=domain_description,
+            assumptions_and_context=assumptions_and_context,
+            contradictions_and_gaps=contradictions_and_gaps,
+            sufficient_sources=not speculative,
+            hypotheses=hypotheses,
+            warnings=[] if not speculative else [speculative_warning[lang]],
+        )
 
         elapsed = time.perf_counter() - t0
+        attempts = 1 if rng.random() > 0.15 else 2
+        input_text_for_estimate = problem.raw_text + " ".join(c.text for c in chunks)
         stats = GenerationCallStats(
             model=self.model_name,
             input_tokens=_estimate_tokens(input_text_for_estimate),
-            output_tokens=_estimate_tokens(output_text_total),
+            output_tokens=_estimate_tokens(output_text_total + domain_description),
             cached_tokens=0,
             tool_tokens=0,
-            cost_usd=round(
-                _estimate_tokens(input_text_for_estimate) / 1000 * _MOCK_PRICE_PER_1K_INPUT_USD
-                + _estimate_tokens(output_text_total) / 1000 * _MOCK_PRICE_PER_1K_OUTPUT_USD,
-                6,
+            cost_rub=round(
+                _estimate_tokens(input_text_for_estimate) / 1000 * _MOCK_PRICE_RUB_PER_1K_INPUT
+                + _estimate_tokens(output_text_total) / 1000 * _MOCK_PRICE_RUB_PER_1K_OUTPUT,
+                4,
             ),
             attempts_to_valid_json=attempts,
             success_on_first_attempt=(attempts == 1),
             generation_time_sec=round(elapsed, 4),
             is_mock=True,
         )
-        return hypotheses, stats
-
-    def extract_entities(
-        self,
-        chunks: list[Chunk],
-        sources_by_id: dict[UUID, Source],
-    ) -> list[Entity]:
-        """Очень простое (мок) извлечение сущностей: по ключевым словам из
-        текста чанков. Не претендует на качество NER реального LLM — это
-        заглушка, реализующая тот же контракт (список Entity, валидный по
-        schemas.py), чтобы retrieval/UI могли строить граф связей (п.8 ТЗ)."""
-        keyword_types = {
-            "сталь": EntityType.material,
-            "сплав": EntityType.material,
-            "titan": EntityType.material,
-            "титан": EntityType.material,
-            "алюмин": EntityType.material,
-            "жаропрочност": EntityType.property,
-            "коррозион": EntityType.property,
-            "прочност": EntityType.property,
-            "твёрдост": EntityType.property,
-            "твердост": EntityType.property,
-            "пластичн": EntityType.property,
-            "термообработ": EntityType.process,
-            "закалк": EntityType.process,
-            "отпуск": EntityType.process,
-            "легирован": EntityType.process,
-            "температур": EntityType.parameter,
-            "скорост": EntityType.parameter,
-        }
-
-        found: dict[str, Entity] = {}
-        for chunk in chunks:
-            lowered = chunk.text.lower()
-            for keyword, etype in keyword_types.items():
-                if keyword in lowered:
-                    key = keyword
-                    if key not in found:
-                        found[key] = Entity(name=keyword, type=etype, source_ids=[])
-                    if chunk.source_id not in found[key].source_ids:
-                        found[key].source_ids.append(chunk.source_id)
-        return list(found.values())
+        return response, stats
 
 
-# ---------------------------------------------------------------------------
-# YandexLLMClient — заготовка для реального провайдера (НЕ РЕАЛИЗОВАНО)
-# ---------------------------------------------------------------------------
+class YandexResponseValidationError(RuntimeError):
+    """Ответ Yandex AI Studio не прошёл валидацию GenerationResponse даже
+    после повторных попыток."""
 
 
 class YandexLLMClient(LLMClient):
-    """Заготовка клиента для реального LLM-провайдера (Yandex AI Studio,
-    Anthropic или иного). НЕ ВЫЗЫВАЕТ никакой сети — оба метода бросают
-    NotImplementedError, пока пользователь не реализует их сам.
+    """Реальный клиент Yandex AI Studio (Qwen3-235B-A22B-FP8) через
+    OpenAI-совместимый Responses API. Использует системный промпт из
+    Приложения A ТЗ v2 (src/llm/yandex_prompt.py::get_system_prompt)."""
 
-    Как подключить (см. также README.md → "Как подключить реальный LLM"):
-      1. Получить API-ключ у выбранного провайдера (например, Yandex AI
-         Studio: https://yandex.cloud/ru/docs/foundation-models/ или
-         Anthropic: https://docs.claude.com/).
-      2. Положить ключ в .env, например YANDEX_API_KEY=... (или
-         ANTHROPIC_API_KEY=..., если выбран Claude — переменная уже
-         заготовлена в env.example).
-      3. Установить LLM_PROVIDER=yandex (или другое имя провайдера) в .env
-         — src/config.py и src/llm/factory.py (см. get_llm_client) должны
-         тогда вернуть экземпляр этого класса вместо MockLLMClient.
-      4. Реализовать тело generate_hypotheses и extract_entities ниже:
-         - собрать системный промпт из problem + chunks (см. пример
-           структуры промпта в docstring метода);
-         - вызвать API провайдера с structured output / function calling,
-           чтобы результат сразу парсился в list[Hypothesis] / list[Entity]
-           (используйте `Hypothesis.model_json_schema()` /
-           `Entity.model_json_schema()` как schema для structured output);
-         - заполнить GenerationCallStats реальными данными об использовании
-           токенов и стоимости из ответа API (обычно поле usage в ответе);
-         - НЕ забыть is_mock=False.
-    """
-
-    model_name = "yandexgpt/not-configured"
-
-    def __init__(self, api_key: str | None = None, model_name: str | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        folder_id: str,
+        model_name: str,
+        base_url: str,
+        temperature: float = 0.35,
+        top_p: float = 0.8,
+        max_retries: int = 2,
+        max_output_tokens_base: int = 600,
+        max_output_tokens_per_hypothesis: int = 700,
+    ) -> None:
+        if not api_key or not folder_id:
+            raise ValueError(
+                "YandexLLMClient требует YANDEX_CLOUD_API_KEY и YANDEX_CLOUD_FOLDER "
+                "в .env (см. README -> 'Как сменить модель/провайдера')."
+            )
         self.api_key = api_key
-        if model_name:
-            self.model_name = model_name
+        self.folder_id = folder_id
+        self.model_name = model_name
+        self.base_url = base_url
+        self.temperature = temperature
+        self.top_p = top_p
+        self.max_retries = max_retries
+        self.max_output_tokens_base = max_output_tokens_base
+        self.max_output_tokens_per_hypothesis = max_output_tokens_per_hypothesis
+
+        import openai
+
+        self._client = openai.OpenAI(api_key=api_key, base_url=base_url, project=folder_id)
+
+    def _max_output_tokens(self, top_k_hypotheses: int) -> int:
+        return self.max_output_tokens_base + self.max_output_tokens_per_hypothesis * top_k_hypotheses
+
+    def _build_user_message(self, request: GenerationRequest, chunks: list[Chunk]) -> str:
+        from src.llm.yandex_prompt import build_user_message
+
+        return build_user_message(request, chunks)
+
+    @staticmethod
+    def _extract_json(raw_text: str) -> dict:
+        text = raw_text.strip()
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.lower().startswith("json"):
+                text = text[4:]
+        first = text.find("{")
+        last = text.rfind("}")
+        if first == -1 or last == -1 or last < first:
+            raise YandexResponseValidationError("В ответе модели не найден JSON-объект")
+        return json.loads(text[first : last + 1])
 
     def generate_hypotheses(
         self,
-        problem: TargetProblem,
+        request: GenerationRequest,
         chunks: list[Chunk],
         sources_by_id: dict[UUID, Source],
-        top_k: int,
-    ) -> tuple[list[Hypothesis], GenerationCallStats]:
-        """
-        Пример структуры запроса (НЕ выполняется, только для ориентира):
+    ) -> tuple[GenerationResponse, GenerationCallStats]:
+        from src.llm.yandex_prompt import get_system_prompt
 
-            system_prompt = build_system_prompt(problem)  # ограничения, домен
-            user_prompt = build_user_prompt(problem, chunks, top_k)
-            response = client.chat.completions.create(
-                model=self.model_name,
-                messages=[...],
-                response_format={"type": "json_schema", "json_schema": Hypothesis.model_json_schema()},
+        t0 = time.perf_counter()
+        system_prompt = get_system_prompt(request.top_k_hypotheses)
+        user_message = self._build_user_message(request, chunks)
+        max_tokens = self._max_output_tokens(request.top_k_hypotheses)
+
+        last_error: Exception | None = None
+        input_tokens = output_tokens = cached_tokens = 0
+        attempts = 0
+        current_input = user_message
+
+        for attempt in range(1, self.max_retries + 2):
+            attempts = attempt
+            api_response = self._client.responses.create(
+                model=f"gpt://{self.folder_id}/{self.model_name}",
+                temperature=self.temperature,
+                top_p=self.top_p,
+                instructions=system_prompt,
+                input=current_input,
+                max_output_tokens=max_tokens,
             )
-            # распарсить response -> list[Hypothesis], заполнить GenerationCallStats
-            # из response.usage (input/output/cached tokens), is_mock=False
+            raw_text = api_response.output_text
 
-        Документация Yandex Foundation Models:
-        https://yandex.cloud/ru/docs/foundation-models/
-        """
-        raise NotImplementedError(
-            "YandexLLMClient.generate_hypotheses не реализован. Это ожидаемое "
-            "поведение: пользователь ещё не подключил реальный LLM-провайдер. "
-            "См. README.md → 'Как подключить реальный LLM'. Для демо и "
-            "тестирования используйте LLM_PROVIDER=mock (MockLLMClient)."
-        )
+            usage = getattr(api_response, "usage", None)
+            if usage is not None:
+                input_tokens = getattr(usage, "input_tokens", getattr(usage, "prompt_tokens", 0)) or 0
+                output_tokens = getattr(usage, "output_tokens", getattr(usage, "completion_tokens", 0)) or 0
+                cached_tokens = getattr(usage, "cached_tokens", 0) or 0
 
-    def extract_entities(
-        self,
-        chunks: list[Chunk],
-        sources_by_id: dict[UUID, Source],
-    ) -> list[Entity]:
-        raise NotImplementedError(
-            "YandexLLMClient.extract_entities не реализован. См. README.md → "
-            "'Как подключить реальный LLM'."
+            try:
+                data = self._extract_json(raw_text)
+                data.setdefault("problem_id", str(request.problem.id))
+                data.setdefault("request_id", str(uuid4()))
+                response = GenerationResponse.model_validate(data)
+                elapsed = time.perf_counter() - t0
+                stats = GenerationCallStats(
+                    model=self.model_name,
+                    input_tokens=input_tokens or _estimate_tokens(system_prompt + user_message),
+                    output_tokens=output_tokens or _estimate_tokens(raw_text),
+                    cached_tokens=cached_tokens,
+                    tool_tokens=0,
+                    cost_rub=0.0,
+                    attempts_to_valid_json=attempts,
+                    success_on_first_attempt=(attempts == 1),
+                    generation_time_sec=round(elapsed, 4),
+                    is_mock=False,
+                )
+                return response, stats
+            except Exception as e:
+                last_error = e
+                current_input = (
+                    user_message
+                    + "\n\n<validation_error>Предыдущий ответ не прошёл валидацию: "
+                    + f"{e}. Верни ИСПРАВЛЕННЫЙ JSON, строго по описанной схеме, без пояснений "
+                    + "вокруг JSON.</validation_error>"
+                )
+
+        raise YandexResponseValidationError(
+            f"Ответ Yandex AI Studio не прошёл валидацию после {attempts} попыток: {last_error}"
         )
